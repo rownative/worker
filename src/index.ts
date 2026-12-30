@@ -1,4 +1,5 @@
-import { builtRouteKmlFolders, handleUserRoutes, submitCourseJsonToLibrary, type UserRouteDeps } from './user-routes';
+import { builtRouteKmlFolders, handleUserRoutes, submitCourseJsonToLibrary, type PrState, type UserRouteDeps } from './user-routes';
+import { TIMED_COURSE_ID, describeBuiltCourseTimes, isBuiltCourseId, loadBuiltCourseForTiming } from './course-timing';
 import type { CourseJson } from './course-validate';
 import { unzipSync } from 'fflate';
 import { kmlToCourse, haversine, type CourseFromKml } from './kml-to-course';
@@ -227,7 +228,7 @@ export default {
       if (!athleteId) return new Response('Unauthorised', { status: 401 });
       const liked: string[] = env.ROWING_COURSES ? JSON.parse((await env.ROWING_COURSES.get(`liked:${athleteId}`)) ?? '[]') : [];
       // CrewNerd syncs this file: the rower's own built courses ride along with the liked ones.
-      return bundleKml(liked, await builtRouteKmlFolders(env, athleteId));
+      return bundleKml(liked, await builtRouteKmlFolders(env, athleteId, new Set(liked.map(String))));
     }
 
     // Single course KML
@@ -573,7 +574,7 @@ export default {
     }
 
     // POST /api/courses/{id}/calculate-time
-    const calcMatch = path.match(/^\/api\/courses\/(\d+)\/calculate-time\/?$/);
+    const calcMatch = path.match(new RegExp(`^/api/courses/${TIMED_COURSE_ID}/calculate-time/?$`));
     if (calcMatch && request.method === 'POST') {
       const courseId = calcMatch[1];
       const session = await getSessionFromRequest(request, env);
@@ -582,7 +583,7 @@ export default {
     }
 
     // POST /api/courses/{id}/course-times — save course time
-    const saveMatch = path.match(/^\/api\/courses\/(\d+)\/course-times\/?$/);
+    const saveMatch = path.match(new RegExp(`^/api/courses/${TIMED_COURSE_ID}/course-times/?$`));
     if (saveMatch && request.method === 'POST') {
       const courseId = saveMatch[1];
       const athleteId = await getAthleteIdFromRequest(request, env);
@@ -1484,7 +1485,30 @@ function userRouteDeps(env: Env): UserRouteDeps {
       const r = await openCoursePR(env, course, kml, 'builder');
       return r.ok ? { ok: true, prUrl: r.prUrl } : { ok: false, error: r.error };
     },
+    prState: (prUrl) => libraryPrState(env, prUrl),
   };
+}
+
+/** open / merged / closed for a PR on the courses repo, by its html URL; 'unknown' on any doubt. */
+async function libraryPrState(env: Env, prUrl: string): Promise<PrState> {
+  const repo = env.GITHUB_REPO ?? 'rownative/courses';
+  const m = prUrl.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)$/);
+  if (!m || m[1] !== repo) return 'unknown';
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'rownative-worker',
+  };
+  if (env.GITHUB_TOKEN) headers['Authorization'] = `Bearer ${env.GITHUB_TOKEN}`;
+  try {
+    const res = await fetch(`${GITHUB_API}/repos/${repo}/pulls/${m[2]}`, { headers });
+    if (!res.ok) return 'unknown';
+    const pr = (await res.json()) as { state?: string; merged?: boolean };
+    if (pr.merged) return 'merged';
+    return pr.state === 'open' ? 'open' : pr.state === 'closed' ? 'closed' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 /** POST /api/courses/submit with a JSON body: a course in the courses/SCHEMA.md shape. */
@@ -1644,10 +1668,17 @@ async function handleCalculateTime(
   const activityId = body.activityId;
   if (!activityId) return jsonResponse({ error: 'activityId required' }, 400, true);
 
-  // Fetch course JSON
-  const courseRes = await fetch(`${COURSES_BASE}/courses/${courseId}.json`);
-  if (!courseRes.ok) return jsonResponse({ error: 'Course not found' }, 404, true);
-  const course = (await courseRes.json()) as { id: string; polygons: unknown[]; distance_m?: number };
+  // Library courses come from GitHub; built courses (r-…) from D1, if this rower may time them.
+  let course: { id: string; polygons: unknown[]; distance_m?: number };
+  if (isBuiltCourseId(courseId)) {
+    const built = await loadBuiltCourseForTiming(env, courseId, session.athleteId);
+    if ('error' in built) return jsonResponse({ error: built.error }, built.status, true);
+    course = built.course;
+  } else {
+    const courseRes = await fetch(`${COURSES_BASE}/courses/${courseId}.json`);
+    if (!courseRes.ok) return jsonResponse({ error: 'Course not found' }, 404, true);
+    course = (await courseRes.json()) as { id: string; polygons: unknown[]; distance_m?: number };
+  }
   if (!course.polygons || course.polygons.length < 2) {
     return jsonResponse({ error: 'Invalid course' }, 400, true);
   }
@@ -1731,6 +1762,11 @@ async function handleSaveCourseTime(
   if (!activityId || typeof timeS !== 'number' || typeof distanceM !== 'number') {
     return jsonResponse({ error: 'activityId, timeS, distanceM required' }, 400, true);
   }
+  const builtCourse = isBuiltCourseId(courseId);
+  if (builtCourse) {
+    const built = await loadBuiltCourseForTiming(env, courseId, athleteId);
+    if ('error' in built) return jsonResponse({ error: built.error }, built.status, true);
+  }
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
   const wd = workoutDate && /^\d{4}-\d{2}-\d{2}/.test(workoutDate) ? workoutDate.slice(0, 10) : null;
@@ -1746,9 +1782,10 @@ async function handleSaveCourseTime(
     priorCount = 0;
   }
 
-  const courses = await getCourseIndex(env);
+  // Built courses aren't in the library index: no first-measured notice for them.
+  const courses = builtCourse ? [] : await getCourseIndex(env);
   const status = courseStatusById(courses, courseId);
-  const notifyFirstMeasured = priorCount === 0 && status === 'provisional';
+  const notifyFirstMeasured = !builtCourse && priorCount === 0 && status === 'provisional';
 
   try {
     await env.DB.prepare(
@@ -1811,7 +1848,7 @@ async function handleGetCourseTimes(athleteId: string, env: Env): Promise<Respon
         throw colErr;
       }
     }
-    return jsonResponse({ courseTimes: results }, 200, true);
+    return jsonResponse({ courseTimes: await describeBuiltCourseTimes(env, athleteId, results) }, 200, true);
   } catch (e) {
     const msg = e instanceof Error ? e.message : 'Database error';
     return jsonResponse({ error: msg }, 500, true);
@@ -2753,10 +2790,17 @@ async function handleChallengeSubmit(
     }, 400, true);
   }
 
-  // Fetch course JSON
-  const courseRes = await fetch(`${COURSES_BASE}/courses/${courseId}.json`);
-  if (!courseRes.ok) return jsonResponse({ error: 'Course not found' }, 404, true);
-  const course = (await courseRes.json()) as { id: string; polygons: unknown[]; distance_m?: number };
+  // Library courses come from GitHub; built courses (r-…) from D1, if this rower may time them.
+  let course: { id: string; polygons: unknown[]; distance_m?: number };
+  if (isBuiltCourseId(courseId)) {
+    const built = await loadBuiltCourseForTiming(env, courseId, session.athleteId);
+    if ('error' in built) return jsonResponse({ error: built.error }, built.status, true);
+    course = built.course;
+  } else {
+    const courseRes = await fetch(`${COURSES_BASE}/courses/${courseId}.json`);
+    if (!courseRes.ok) return jsonResponse({ error: 'Course not found' }, 404, true);
+    course = (await courseRes.json()) as { id: string; polygons: unknown[]; distance_m?: number };
+  }
   if (!course.polygons || course.polygons.length < 2) {
     return jsonResponse({ error: 'Invalid course' }, 400, true);
   }

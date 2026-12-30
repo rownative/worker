@@ -1,7 +1,8 @@
 import { env, applyD1Migrations, createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index';
-import { checkBuiltCourse, normaliseBuiltCourse, newRouteId, BUILDER_SUBMITTED_BY } from '../src/user-routes';
+import { builtRouteKmlFolders, checkBuiltCourse, normaliseBuiltCourse, newRouteId, BUILDER_SUBMITTED_BY } from '../src/user-routes';
+import { loadBuiltCourseForTiming } from '../src/course-timing';
 import { polygonChainLengthM, validateCourse, type CourseJson } from '../src/course-validate';
 import { courseToGpx, courseToKml } from '../src/course-export';
 import fixture from './fixtures/built-course.json';
@@ -34,6 +35,7 @@ async function save(athleteId: string, body: unknown) {
 beforeEach(async () => {
 	await applyD1Migrations(env.DB!, env.TEST_MIGRATIONS);
 	await env.DB!.prepare('DELETE FROM user_routes').run();
+	await env.DB!.prepare('DELETE FROM course_times').run();
 });
 afterEach(() => vi.restoreAllMocks());
 
@@ -204,8 +206,7 @@ describe('submitting to the library', () => {
 		expect(validateCourse(submitted)).toMatchObject({ ok: true, warnings: [] });
 		expect(gh.puts.some((p) => p.url.includes('/contents/kml/') && p.content.includes('<Placemark>'))).toBe(true);
 
-		// Submitted courses stay public and can no longer be deleted or resubmitted
-		expect((await call(`/api/me/routes/${id}`, await as('111', { method: 'DELETE' }))).status).toBe(409);
+		// While the PR is open a submitted course stays public and can't be edited or resubmitted
 		expect((await call(`/api/me/routes/${id}/submit`, await as('111', { method: 'POST' }), withToken())).status).toBe(409);
 		expect((await call(`/api/routes/${id}`)).status).toBe(200);
 	});
@@ -217,5 +218,169 @@ describe('submitting to the library', () => {
 		expect(((await res.json()) as { prUrl: string }).prUrl).toContain('/pull/999');
 		const bad = await call('/api/courses/submit', await as('111', { method: 'POST', body: JSON.stringify({ ...course(), polygons: [] }) }), withToken());
 		expect(bad.status).toBe(400);
+	});
+});
+
+// ── Review points (rownative/courses#35, worker#11) ─────────────────────────────
+async function saveId(athleteId: string, body: unknown): Promise<string> {
+	return ((await (await save(athleteId, body)).json()) as { route: { id: string } }).route.id;
+}
+
+/** GitHub as the submit flow sees it, with the library PR in the given state. */
+function mockGitHubPr(state: 'open' | 'closed' | 'merged') {
+	vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+		const method = init?.method ?? 'GET';
+		if (url.includes('/contents/courses/index.json')) return Response.json({ content: btoa(JSON.stringify([{ id: '300' }])), encoding: 'base64', sha: 's' });
+		if (url.includes('/git/ref/heads/main')) return Response.json({ object: { sha: 'abc' } });
+		if (url.endsWith('/git/refs') && method === 'POST') return Response.json({}, { status: 201 });
+		if (url.includes('/contents/') && method === 'PUT') return Response.json({}, { status: 201 });
+		if (url.includes('/contents/courses/')) return new Response('not found', { status: 404 });
+		if (url.endsWith('/pulls') && method === 'POST') return Response.json({ html_url: 'https://github.com/rownative/courses/pull/999' });
+		if (url.endsWith('/pulls/999')) return Response.json({ state: state === 'open' ? 'open' : 'closed', merged: state === 'merged' });
+		return new Response('unexpected ' + url, { status: 500 });
+	});
+}
+const withGitHub = () => ({ ...env, GITHUB_TOKEN: 'test-token' }) as Env;
+
+async function submitted(state: 'open' | 'closed' | 'merged'): Promise<string> {
+	mockGitHubPr(state);
+	const id = await saveId('111', { course: course(), visibility: 'link' });
+	expect((await call(`/api/me/routes/${id}/submit`, await as('111', { method: 'POST' }), withGitHub())).status).toBe(200);
+	return id;
+}
+
+describe('a submitted course is not stuck (review point 1)', () => {
+	it('comes back as a private course the rower can edit and resubmit when its PR is closed unmerged', async () => {
+		const id = await submitted('closed');
+		const got = await call(`/api/me/routes/${id}`, await as('111'), withGitHub());
+		const route = ((await got.json()) as { route: { visibility: string; prUrl: string | null; libraryId: string | null } }).route;
+		expect(route).toMatchObject({ visibility: 'private', prUrl: null, libraryId: null });
+		const put = await call(`/api/me/routes/${id}`, await as('111', { method: 'PUT', body: JSON.stringify({ course: { ...course(), name: 'Fixed name' } }) }), withGitHub());
+		expect(put.status).toBe(200);
+		expect((await call(`/api/me/routes/${id}/submit`, await as('111', { method: 'POST' }), withGitHub())).status).toBe(200);
+	});
+
+	it('shows the unlocked state in the list too', async () => {
+		const id = await submitted('closed');
+		const list = (await (await call('/api/me/routes', await as('111'), withGitHub())).json()) as { routes: Array<{ id: string; visibility: string }> };
+		expect(list.routes.find((r) => r.id === id)?.visibility).toBe('private');
+	});
+
+	it('stays submitted while the PR is open or once it is merged', async () => {
+		for (const state of ['open', 'merged'] as const) {
+			const id = await submitted(state);
+			const route = ((await (await call(`/api/me/routes/${id}`, await as('111'), withGitHub())).json()) as { route: { visibility: string } }).route;
+			expect(route.visibility).toBe('submitted');
+			vi.restoreAllMocks();
+		}
+	});
+
+	it('can always be deleted by its owner, which leaves the library PR alone', async () => {
+		const id = await submitted('open');
+		const del = await call(`/api/me/routes/${id}`, await as('111', { method: 'DELETE' }), withGitHub());
+		expect(del.status).toBe(200);
+		expect((await call(`/api/me/routes/${id}`, await as('111'))).status).toBe(404);
+	});
+
+	it('only POST submits: any other method on /submit is refused and changes nothing', async () => {
+		const id = await saveId('111', { course: course() });
+		for (const method of ['GET', 'PUT', 'DELETE']) {
+			expect((await call(`/api/me/routes/${id}/submit`, await as('111', { method }))).status).toBe(405);
+		}
+		expect((await call(`/api/me/routes/${id}`, await as('111'))).status).toBe(200);
+	});
+});
+
+describe('choosing which built courses go to CrewNerd (review point 7)', () => {
+	it('leaves out a course the rower switched off', async () => {
+		const keep = await saveId('111', { course: course() });
+		const drop = await saveId('111', { course: { ...course(), name: 'Not for CrewNerd' } });
+		const put = await call(`/api/me/routes/${drop}`, await as('111', { method: 'PUT', body: JSON.stringify({ inCrewnerd: false }) }));
+		expect(((await put.json()) as { route: { inCrewnerd: boolean } }).route.inCrewnerd).toBe(false);
+		const kml = await (await call('/api/courses/kml/liked', await as('111'))).text();
+		expect(kml).toContain('Charles - BU Bridge to Weeks');
+		expect(kml).not.toContain('Not for CrewNerd');
+		void keep;
+	});
+
+	it('does not add a submitted course twice when the rower also likes its library copy', async () => {
+		const id = await submitted('merged');
+		vi.restoreAllMocks();
+		const route = ((await (await call(`/api/me/routes/${id}`, await as('111'))).json()) as { route: { libraryId: string } }).route;
+		const folders = await builtRouteKmlFolders(env, '111', new Set([route.libraryId]));
+		expect(folders).toEqual([]);
+		expect(await builtRouteKmlFolders(env, '111', new Set())).toHaveLength(1);
+	});
+
+	it('refuses a non-boolean choice', async () => {
+		const id = await saveId('111', { course: course() });
+		const put = await call(`/api/me/routes/${id}`, await as('111', { method: 'PUT', body: JSON.stringify({ inCrewnerd: 'no' }) }));
+		expect(put.status).toBe(400);
+	});
+});
+
+describe('timing built courses (review point 2)', () => {
+	it('lets the owner time a private course, and nobody else', async () => {
+		const id = await saveId('111', { course: course() });
+		expect('course' in (await loadBuiltCourseForTiming(env, id, '111'))).toBe(true);
+		expect(await loadBuiltCourseForTiming(env, id, '222')).toMatchObject({ status: 404 });
+		expect(await loadBuiltCourseForTiming(env, 'r-nosuchcourse', '111')).toMatchObject({ status: 404 });
+	});
+
+	it('lets any signed-in rower with the id time a link or submitted course', async () => {
+		const id = await saveId('111', { course: course(), visibility: 'link' });
+		const res = await loadBuiltCourseForTiming(env, id, '222');
+		expect('course' in res && res.course.polygons.length).toBe(course().polygons.length);
+	});
+
+	it('accepts r- ids on calculate-time and course-times (sign-in still required)', async () => {
+		const id = await saveId('111', { course: course() });
+		expect((await call(`/api/courses/${id}/calculate-time`, { method: 'POST', body: '{}' })).status).toBe(401);
+		expect((await call(`/api/courses/${id}/course-times`, { method: 'POST', body: '{}' })).status).toBe(401);
+	});
+
+	it('saves a time on a built course for a rower who may time it, and refuses others', async () => {
+		const id = await saveId('111', { course: course() });
+		const body = JSON.stringify({ activityId: 'i1', timeS: 200, distanceM: 817, workoutDate: '2026-12-30' });
+		expect((await call(`/api/courses/${id}/course-times`, await as('111', { method: 'POST', body }))).status).toBe(200);
+		expect((await call(`/api/courses/${id}/course-times`, await as('222', { method: 'POST', body }))).status).toBe(404);
+	});
+
+	it('names built courses on My times, and says when a time predates a change or the course is gone', async () => {
+		const id = await saveId('111', { course: course() });
+		const body = JSON.stringify({ activityId: 'i1', timeS: 200, distanceM: 817 });
+		await call(`/api/courses/${id}/course-times`, await as('111', { method: 'POST', body }));
+		type Times = { courseTimes: Array<{ course_id: string; courseName?: string; courseChanged?: boolean; courseDeleted?: boolean }> };
+		let times = (await (await call('/api/me/course-times', await as('111'))).json()) as Times;
+		expect(times.courseTimes[0]).toMatchObject({ course_id: id, courseName: 'Charles - BU Bridge to Weeks', courseChanged: false });
+
+		// Renaming keeps the gates: still the same course. Moving a gate changes it.
+		await new Promise((r) => setTimeout(r, 5));
+		await call(`/api/me/routes/${id}`, await as('111', { method: 'PUT', body: JSON.stringify({ course: { ...course(), name: 'Renamed' } }) }));
+		times = (await (await call('/api/me/course-times', await as('111'))).json()) as Times;
+		expect(times.courseTimes[0]).toMatchObject({ courseName: 'Renamed', courseChanged: false });
+		const moved = course();
+		moved.polygons[1].points = moved.polygons[1].points.map((p) => ({ lat: p.lat + 0.00005, lon: p.lon }));
+		await call(`/api/me/routes/${id}`, await as('111', { method: 'PUT', body: JSON.stringify({ course: moved }) }));
+		times = (await (await call('/api/me/course-times', await as('111'))).json()) as Times;
+		expect(times.courseTimes[0]).toMatchObject({ courseChanged: true });
+
+		await call(`/api/me/routes/${id}`, await as('111', { method: 'DELETE' }));
+		times = (await (await call('/api/me/course-times', await as('111'))).json()) as Times;
+		expect(times.courseTimes[0]).toMatchObject({ course_id: id, courseDeleted: true });
+	});
+
+	it('keeps times readable under the built course after it is submitted and merged into the library', async () => {
+		const id = await saveId('111', { course: course(), visibility: 'link' });
+		const body = JSON.stringify({ activityId: 'i2', timeS: 210, distanceM: 817 });
+		expect((await call(`/api/courses/${id}/course-times`, await as('111', { method: 'POST', body }))).status).toBeLessThan(300);
+		mockGitHubPr('merged');
+		expect((await call(`/api/me/routes/${id}/submit`, await as('111', { method: 'POST' }), withGitHub())).status).toBe(200);
+		// The times stay on the r- id (they are not moved to the library id), named and unchanged.
+		const times = (await (await call('/api/me/course-times', await as('111'))).json()) as { courseTimes: Array<Record<string, unknown>> };
+		expect(times.courseTimes).toHaveLength(1);
+		expect(times.courseTimes[0]).toMatchObject({ course_id: id, courseName: 'Charles - BU Bridge to Weeks', courseChanged: false });
+		expect(times.courseTimes[0]).not.toHaveProperty('courseDeleted');
 	});
 });

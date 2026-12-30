@@ -27,16 +27,16 @@ The worker runs on Cloudflare and handles all `/api/*` and `/oauth/*` routes for
 | `/api/rowers/courses/{id}/unfollow` | POST | Cookie | Unlike a course |
 | `/api/courses/import-zip` | POST | Cookie | Import Rowsandall ZIP (multipart, `file` field) |
 | `/api/courses/submit` | POST | Cookie | Submit new course: multipart (`file` KML, optional `name`), or a JSON body holding a course in the `courses/SCHEMA.md` shape (bare or as `{ course }`). JSON courses must pass the `validate_course.py` rules with no warnings. Returns `{ prUrl }` (JSON also returns `id`) |
-| `/api/me/routes` | GET | Cookie | Courses I built with the route builder. Returns `{ routes: [{ id, visibility, course, params, prUrl, libraryId, createdAt, updatedAt }] }` |
+| `/api/me/routes` | GET | Cookie | Courses I built with the route builder. Returns `{ routes: [{ id, visibility, course, params, prUrl, libraryId, inCrewnerd, createdAt, updatedAt }] }`. A submitted course whose library PR was closed unmerged comes back as `private` |
 | `/api/me/routes` | POST | Cookie | Save a built course. Body: `{ course, visibility: "private"\|"link", params? }`. The server sets `id`, `status`, `submitted_by`, `distance_m` and the centre, and refuses a course with validator errors or warnings. Max 100 per rower, 1 MB |
-| `/api/me/routes/{id}` | GET / PUT / DELETE | Cookie | Read, update (`course`, `visibility`, `params`) or delete one of my built courses. A submitted course cannot be changed or deleted here |
+| `/api/me/routes/{id}` | GET / PUT / DELETE | Cookie | Read, update (`course`, `visibility`, `params`, `inCrewnerd`: whether it goes in my CrewNerd file) or delete one of my built courses. While its library PR is open or merged a submitted course keeps its course and visibility; it can always be deleted (the PR stays) |
 | `/api/me/routes/{id}/submit` | POST | Cookie | Open a library PR for a built course (gets the next library id). Returns `{ prUrl, route }`; the course becomes `submitted` |
 | `/api/courses/update` | POST | Cookie | Update provisional course (multipart, `id`, `file`, optional `name`) |
 | `/api/auth/crewnerd` | POST | Bearer | Exchange intervals.icu bearer token for API key. Header: `Authorization: Bearer <token>`. Returns `{ api_key }` |
 | `/api/me/activities` | GET | Cookie | OTW rowing activities from last month (for course time calculation) |
-| `/api/courses/{id}/calculate-time` | POST | Cookie | Calculate time on course from activity. Body: `{ activityId }`. Returns `{ valid, timeS, distanceM, validationNote }` |
-| `/api/courses/{id}/course-times` | POST | Cookie | Save course time. Body: `{ activityId, timeS, distanceM, validationNote?, workoutDate? }` (workoutDate: YYYY-MM-DD of the workout) |
-| `/api/me/course-times` | GET | Cookie | List saved course times (returns `{ courseTimes }` with `id`, `activity_id`, `course_id`, `time_s`, `distance_m`, `workout_date`, `created_at`, etc.) |
+| `/api/courses/{id}/calculate-time` | POST | Cookie | Calculate time on course from activity. Body: `{ activityId }`. Returns `{ valid, timeS, distanceM, validationNote }`. `{id}` is a library id or a built course's `r-…` id: a private built course can be timed by its owner only, a `link` or `submitted` one by any signed-in rower |
+| `/api/courses/{id}/course-times` | POST | Cookie | Save course time. Body: `{ activityId, timeS, distanceM, validationNote?, workoutDate? }` (workoutDate: YYYY-MM-DD of the workout). Same ids and access as calculate-time |
+| `/api/me/course-times` | GET | Cookie | List saved course times (returns `{ courseTimes }` with `id`, `activity_id`, `course_id`, `time_s`, `distance_m`, `workout_date`, `created_at`, etc.). Times on built courses also carry `courseName`, `courseChanged` (saved before the gates last changed) or `courseDeleted` |
 | `/api/me/course-times/{id}` | DELETE | Cookie | Remove a saved course time by id |
 
 ### Challenges (public)

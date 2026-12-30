@@ -19,6 +19,8 @@ export default defineWorkersConfig({
 				'src/user-routes.ts': { lines: 85 },
 				'src/course-validate.ts': { lines: 85 },
 				'src/course-export.ts': { lines: 90 },
+				// Timing built courses (rownative/courses#35 review)
+				'src/course-timing.ts': { lines: 85 },
 			},
 		},
 		poolOptions: {
