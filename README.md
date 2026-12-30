@@ -46,7 +46,10 @@ The worker runs on Cloudflare and handles all `/api/*` and `/oauth/*` routes for
 | `/api/challenges` | GET | — | List challenges. Query: `?status=active\|upcoming\|past` (default: active). Returns `{ challenges }` |
 | `/api/challenges/{id}` | GET | — | Challenge detail |
 | `/api/challenges/{id}/results` | GET | — | Leaderboard results (valid/manual_ok only). Returns `{ results }` |
+| `/api/challenges/{id}/results/{resultId}/track` | GET | — | The opted-in course segment of one result. Returns `{ latlng }`; 404 when the rower did not share it |
 | `/api/challenges/{id}/submit` | POST | Cookie | Submit result. Body: `{ activityId, displayName?, boatType?, sex? }`. GPS validation via calculateCourseTime; workout date must be within row window |
+
+The four public `GET` routes above answer `Access-Control-Allow-Origin: *` without `Access-Control-Allow-Credentials`, so another site can show challenges and leaderboards from the browser. No cookie or session crosses origins. `submit` and every other signed-in route answer only rownative.icu (and localhost in development).
 
 ### Organiser (auth + isOrganizer required)
 

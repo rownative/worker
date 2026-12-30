@@ -167,3 +167,36 @@ describe('challenge merges', () => {
       expect(row!.course_track_latlng != null).toBe(course === '84');
     });
 });
+
+describe('public challenge reads from another site (rownative/worker#9)', () => {
+  const fromAnotherSite = { headers: { Origin: 'https://another-rowing-app.example' } };
+
+  it.each([
+    'challenges?status=active',
+    'challenges/challenge',
+    'challenges/challenge/results',
+    'challenges/challenge/results/result/track',
+  ])('GET %s answers any origin, without credentials', async (path) => {
+    await challenge(); await result();
+    const res = await request(path, fromAnotherSite);
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    expect(res.headers.get('Access-Control-Allow-Credentials')).toBeNull();
+  });
+
+  it('serves the list, results and opted-in track to another site', async () => {
+    await challenge(); await result();
+    for (const path of ['challenges?status=active', 'challenges/challenge/results', 'challenges/challenge/results/result/track']) {
+      expect((await request(path, fromAnotherSite)).status).toBe(200);
+    }
+  });
+
+  it('keeps the rownative-only grant on signed-in routes', async () => {
+    await challenge();
+    const submit = await request('challenges/challenge/submit', { method: 'POST', ...fromAnotherSite });
+    expect(submit.headers.get('Access-Control-Allow-Origin')).toBe('https://rownative.icu');
+    const me = await request('me', fromAnotherSite);
+    expect(me.headers.get('Access-Control-Allow-Origin')).toBe('https://rownative.icu');
+    const signedIn = await request('me', { headers: { ...fromAnotherSite.headers, Cookie: await cookie() } });
+    expect(signedIn.headers.get('Access-Control-Allow-Origin')).toBe('https://rownative.icu');
+  });
+});

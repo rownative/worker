@@ -612,24 +612,24 @@ export default {
     if (challengesListMatch && request.method === 'GET') {
       const status = url.searchParams.get('status') || 'active';
       const validStatus = ['active', 'upcoming', 'past'].includes(status) ? status : 'active';
-      return withCors(await handleListChallenges(validStatus, env), request);
+      return withPublicReadCors(await handleListChallenges(validStatus, env));
     }
 
     // GET /api/challenges/:challengeId/results/:resultId/track — opted-in course segment only
     const challengeResultTrackMatch = path.match(/^\/api\/challenges\/([^/]+)\/results\/([^/]+)\/track\/?$/);
     if (challengeResultTrackMatch && request.method === 'GET') {
-      return withCors(await handlePublicChallengeResultTrack(
+      return withPublicReadCors(await handlePublicChallengeResultTrack(
         challengeResultTrackMatch[1],
         challengeResultTrackMatch[2],
         env,
-      ), request);
+      ));
     }
 
     // GET /api/challenges/:id/results
     const challengeResultsMatch = path.match(/^\/api\/challenges\/([^/]+)\/results\/?$/);
     if (challengeResultsMatch && request.method === 'GET') {
       const challengeId = challengeResultsMatch[1];
-      return withCors(await handleChallengeResults(challengeId, env), request);
+      return withPublicReadCors(await handleChallengeResults(challengeId, env));
     }
 
     // POST /api/challenges/:id/submit
@@ -645,7 +645,7 @@ export default {
     const challengeDetailMatch = path.match(/^\/api\/challenges\/([^/]+)\/?$/);
     if (challengeDetailMatch && request.method === 'GET') {
       const challengeId = challengeDetailMatch[1];
-      return withCors(await handleChallengeDetail(challengeId, env), request);
+      return withPublicReadCors(await handleChallengeDetail(challengeId, env));
     }
 
     // GET /api/organiser/challenges
@@ -1171,6 +1171,18 @@ function corsHeaders(request: Request): Record<string, string> {
     'Access-Control-Allow-Origin': corsAllowOrigin(request),
     'Access-Control-Allow-Credentials': 'true',
   };
+}
+
+/**
+ * Public, read-only challenge data (list, detail, results, opted-in result tracks) may be read from any
+ * site's browser: `*`, without credentials, so no cookie or session ever crosses origins. Signed-in
+ * routes keep `withCors` (rownative.icu and localhost only).
+ */
+function withPublicReadCors(res: Response): Response {
+  const headers = new Headers(res.headers);
+  headers.set('Access-Control-Allow-Origin', '*');
+  headers.delete('Access-Control-Allow-Credentials');
+  return new Response(res.body, { status: res.status, headers });
 }
 
 /** Apply CORS headers to a response (for local dev when request has localhost Origin). */
