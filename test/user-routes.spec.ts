@@ -151,6 +151,49 @@ describe('/api/routes/{id}', () => {
 	});
 });
 
+describe('listing a course for everyone (visibility "public")', () => {
+	it('saves and switches a course to public, and refuses unknown settings', async () => {
+		const res = await save('111', { course: course(), visibility: 'public' });
+		expect(res.status).toBe(201);
+		const id = ((await res.json()) as { route: { id: string; visibility: string } }).route;
+		expect(id.visibility).toBe('public');
+		const other = await saveId('111', { course: course() });
+		const put = await call(`/api/me/routes/${other}`, await as('111', { method: 'PUT', body: JSON.stringify({ visibility: 'public' }) }));
+		expect(((await put.json()) as { route: { visibility: string } }).route.visibility).toBe('public');
+		expect((await save('111', { course: course(), visibility: 'everyone' })).status).toBe(400);
+	});
+
+	it('GET /api/routes lists public courses only, for anyone, without who made them', async () => {
+		const pub = await saveId('111', { course: { ...course(), name: 'Listed lake' }, visibility: 'public' });
+		await saveId('111', { course: { ...course(), name: 'Link only' }, visibility: 'link' });
+		await saveId('222', { course: { ...course(), name: 'Private one' } });
+		const res = await call('/api/routes');
+		expect(res.status).toBe(200);
+		expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
+		const body = (await res.json()) as { courses: Array<Record<string, unknown>> };
+		expect(body.courses.map((c) => c.name)).toEqual(['Listed lake']);
+		const c = body.courses[0]!;
+		expect(c).toMatchObject({ id: pub, name: 'Listed lake', status: 'built', built: true, visibility: 'public' });
+		for (const k of ['center_lat', 'center_lon', 'distance_m', 'country']) expect(c).toHaveProperty(k);
+		expect(JSON.stringify(body)).not.toContain('111');
+		expect(c).not.toHaveProperty('polygons');
+	});
+
+	it('a public course is served and timed like a link course', async () => {
+		const id = await saveId('111', { course: course(), visibility: 'public' });
+		expect((await call(`/api/routes/${id}`)).status).toBe(200);
+		expect(await loadBuiltCourseForTiming(env, id, '222')).toHaveProperty('course');
+	});
+
+	it('a submitted course is no longer listed (its library copy takes over)', async () => {
+		mockGitHubPr('open');
+		const id = await saveId('111', { course: course(), visibility: 'public' });
+		expect((await call(`/api/me/routes/${id}/submit`, await as('111', { method: 'POST' }), withGitHub())).status).toBe(200);
+		const body = (await (await call('/api/routes')).json()) as { courses: unknown[] };
+		expect(body.courses).toEqual([]);
+	});
+});
+
 describe('CrewNerd sync', () => {
 	it('adds the rower\'s built courses to the liked-courses KML', async () => {
 		await save('111', { course: course() });

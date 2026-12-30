@@ -28,7 +28,13 @@ import {
 	type LatLon,
 } from './course-validate';
 
-export type Visibility = 'private' | 'link' | 'submitted';
+export type Visibility = 'private' | 'link' | 'public' | 'submitted';
+
+/** The settings a rower may choose; 'submitted' is set by submitting. */
+const CHOOSABLE: ReadonlySet<unknown> = new Set(['private', 'link', 'public']);
+const VISIBILITY_ERROR = 'visibility must be private, link or public';
+/** At most this many courses in the public list (newest first). */
+const MAX_LISTED = 2000;
 
 export const MAX_ROUTES_PER_ATHLETE = 100;
 export const MAX_ROUTE_BODY_BYTES = 1024 * 1024;
@@ -245,6 +251,34 @@ export async function submitCourseJsonToLibrary(raw: unknown, deps: UserRouteDep
 	return { prUrl: pr.prUrl, libraryId };
 }
 
+/**
+ * GET /api/routes: the courses rowers chose to list for everyone, as map entries in the
+ * library index's shape (no gates, no athlete id). Public, CORS *.
+ */
+async function listPublicRoutes(env: Env): Promise<Response> {
+	const cors = { 'Access-Control-Allow-Origin': '*' };
+	if (!env.DB) return json({ error: 'Service temporarily unavailable' }, 503, cors);
+	const { results } = await env.DB.prepare("SELECT id, course_json FROM user_routes WHERE visibility = 'public' ORDER BY updated_at DESC LIMIT ?")
+		.bind(MAX_LISTED)
+		.all<{ id: string; course_json: string }>();
+	const courses = (results ?? []).map((r) => {
+		const c = JSON.parse(r.course_json) as CourseJson;
+		return {
+			id: r.id,
+			name: c.name,
+			country: c.country,
+			notes: c.notes ?? '',
+			distance_m: c.distance_m,
+			center_lat: c.center_lat,
+			center_lon: c.center_lon,
+			status: 'built',
+			built: true,
+			visibility: 'public',
+		};
+	});
+	return new Response(JSON.stringify({ courses }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=60', ...cors } });
+}
+
 /** GET /api/routes/{id}[.json|.kml|.gpx]: anyone for link and submitted courses, the owner for private ones. */
 async function servePublicRoute(request: Request, env: Env, id: string, ext: string, deps: UserRouteDeps): Promise<Response> {
 	if (!env.DB) return json({ error: 'Service temporarily unavailable' }, 503);
@@ -285,8 +319,8 @@ async function createRoute(request: Request, env: Env, db: D1Database, athleteId
 	if (body instanceof Response) return body;
 	const count = await db.prepare('SELECT COUNT(*) AS n FROM user_routes WHERE athlete_id = ?').bind(athleteId).first<{ n: number }>();
 	if ((count?.n ?? 0) >= MAX_ROUTES_PER_ATHLETE) return json({ error: `You can keep up to ${MAX_ROUTES_PER_ATHLETE} built courses. Delete one first.` }, 409, cors);
-	const visibility = body.visibility === 'link' ? 'link' : body.visibility === undefined || body.visibility === 'private' ? 'private' : null;
-	if (!visibility) return json({ error: 'visibility must be private or link' }, 400, cors);
+	const visibility = body.visibility === undefined ? 'private' : CHOOSABLE.has(body.visibility) ? (body.visibility as Visibility) : null;
+	if (!visibility) return json({ error: VISIBILITY_ERROR }, 400, cors);
 	const id = newRouteId();
 	const checked = checkBuiltCourse(body.course, id);
 	if ('error' in checked) return json({ error: checked.error }, 400, cors);
@@ -322,8 +356,8 @@ async function updateRoute(request: Request, env: Env, db: D1Database, row: Rout
 	let visibility: Visibility = row.visibility;
 	if (body.visibility !== undefined) {
 		if (row.visibility === 'submitted') return json({ error: 'A submitted course stays public' }, 409, cors);
-		if (body.visibility !== 'private' && body.visibility !== 'link') return json({ error: 'visibility must be private or link' }, 400, cors);
-		visibility = body.visibility;
+		if (!CHOOSABLE.has(body.visibility)) return json({ error: VISIBILITY_ERROR }, 400, cors);
+		visibility = body.visibility as Visibility;
 	}
 	let courseJson = row.course_json;
 	const now = new Date().toISOString();
@@ -351,6 +385,11 @@ async function updateRoute(request: Request, env: Env, db: D1Database, row: Rout
 /** Handles the routes above; returns null when the path is not one of them. */
 export async function handleUserRoutes(request: Request, env: Env, path: string, deps: UserRouteDeps): Promise<Response | null> {
 	const method = request.method;
+
+	if (path === '/api/routes' || path === '/api/routes/') {
+		if (method !== 'GET' && method !== 'HEAD') return null;
+		return listPublicRoutes(env);
+	}
 
 	const pub = path.match(/^\/api\/routes\/([A-Za-z0-9_-]{1,128})(?:\.(json|kml|gpx))?\/?$/);
 	if (pub) {

@@ -176,7 +176,7 @@ export default {
     }
 
     // Rower-built courses from the route builder (rownative/courses#34)
-    if (path.startsWith('/api/me/routes') || path.startsWith('/api/routes/')) {
+    if (path.startsWith('/api/me/routes') || path.startsWith('/api/routes')) {
       const res = await handleUserRoutes(request, env, path, userRouteDeps(env));
       if (res) return res;
     }

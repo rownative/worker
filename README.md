@@ -15,7 +15,8 @@ The worker runs on Cloudflare and handles all `/api/*` and `/oauth/*` routes for
 | `/api/courses` | GET | — | Course index. Returns `{ courses }`. Optional geo filter: `?lat=&lon=&radius=` (all in meters; filters by haversine distance from center) |
 | `/api/courses/kml` | GET | — | KML bundle for course IDs. Query: `?ids=1,2,3` (required) |
 | `/api/courses/{id}` | GET | — | Single course KML. Optional: `?cn=true` for Chinese KML variant |
-| `/api/routes/{id}` | GET | — | A built course as JSON; `.kml` and `.gpx` suffixes give KML (generate_kml layout plus the traced path) and GPX. `link` and `submitted` courses are public with `Access-Control-Allow-Origin: *`; `private` ones answer 404 to everyone but the owner |
+| `/api/routes` | GET | — | Built courses their rowers listed for everyone (`public`), newest first, as `{ courses: [...] }` in the library index's shape (`id`, `name`, `country`, `notes`, `distance_m`, `center_lat`, `center_lon`, `status: "built"`). No gates and no athlete id. `Access-Control-Allow-Origin: *` |
+| `/api/routes/{id}` | GET | — | A built course as JSON; `.kml` and `.gpx` suffixes give KML (generate_kml layout plus the traced path) and GPX. `link`, `public` and `submitted` courses are public with `Access-Control-Allow-Origin: *`; `private` ones answer 404 to everyone but the owner |
 | `/api/me` | GET | — | Current user: `{ athleteId, liked, isOrganizer, athleteDisplayName? }` or `{ athleteId: null, liked: [], isOrganizer: false }`. `athleteDisplayName` from intervals.icu profile (for challenge submission pre-fill). |
 
 ### Authenticated endpoints (cookie or API key)
@@ -28,8 +29,8 @@ The worker runs on Cloudflare and handles all `/api/*` and `/oauth/*` routes for
 | `/api/courses/import-zip` | POST | Cookie | Import Rowsandall ZIP (multipart, `file` field) |
 | `/api/courses/submit` | POST | Cookie | Submit new course: multipart (`file` KML, optional `name`), or a JSON body holding a course in the `courses/SCHEMA.md` shape (bare or as `{ course }`). JSON courses must pass the `validate_course.py` rules with no warnings. Returns `{ prUrl }` (JSON also returns `id`) |
 | `/api/me/routes` | GET | Cookie | Courses I built with the route builder. Returns `{ routes: [{ id, visibility, course, params, prUrl, libraryId, inCrewnerd, createdAt, updatedAt }] }`. A submitted course whose library PR was closed unmerged comes back as `private` |
-| `/api/me/routes` | POST | Cookie | Save a built course. Body: `{ course, visibility: "private"\|"link", params? }`. The server sets `id`, `status`, `submitted_by`, `distance_m` and the centre, and refuses a course with validator errors or warnings. Max 100 per rower, 1 MB |
-| `/api/me/routes/{id}` | GET / PUT / DELETE | Cookie | Read, update (`course`, `visibility`, `params`, `inCrewnerd`: whether it goes in my CrewNerd file) or delete one of my built courses. While its library PR is open or merged a submitted course keeps its course and visibility; it can always be deleted (the PR stays) |
+| `/api/me/routes` | POST | Cookie | Save a built course. Body: `{ course, visibility: "private"\|"link"\|"public", params? }` (`public` also lists it on the map and in search). The server sets `id`, `status`, `submitted_by`, `distance_m` and the centre, and refuses a course with validator errors or warnings. Max 100 per rower, 1 MB |
+| `/api/me/routes/{id}` | GET / PUT / DELETE | Cookie | Read, update (`course`, `visibility` (`private`, `link` or `public`), `params`, `inCrewnerd`: whether it goes in my CrewNerd file) or delete one of my built courses. While its library PR is open or merged a submitted course keeps its course and visibility; it can always be deleted (the PR stays) |
 | `/api/me/routes/{id}/submit` | POST | Cookie | Open a library PR for a built course (gets the next library id). Returns `{ prUrl, route }`; the course becomes `submitted` |
 | `/api/courses/update` | POST | Cookie | Update provisional course (multipart, `id`, `file`, optional `name`) |
 | `/api/auth/crewnerd` | POST | Bearer | Exchange intervals.icu bearer token for API key. Header: `Authorization: Bearer <token>`. Returns `{ api_key }` |
