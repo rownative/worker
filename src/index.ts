@@ -1,3 +1,5 @@
+import { builtRouteKmlFolders, handleUserRoutes, submitCourseJsonToLibrary, type UserRouteDeps } from './user-routes';
+import type { CourseJson } from './course-validate';
 import { unzipSync } from 'fflate';
 import { kmlToCourse, haversine, type CourseFromKml } from './kml-to-course';
 import { calculateCourseTime, type TrackPoint } from './course-time';
@@ -172,6 +174,12 @@ export default {
       });
     }
 
+    // Rower-built courses from the route builder (rownative/courses#34)
+    if (path.startsWith('/api/me/routes') || path.startsWith('/api/routes/')) {
+      const res = await handleUserRoutes(request, env, path, userRouteDeps(env));
+      if (res) return res;
+    }
+
     // Course index (optional geo filter: ?lat=&lon=&radius=)
     if (path === '/api/courses/' || path === '/api/courses') {
       const latVal = url.searchParams.get('lat');
@@ -218,7 +226,8 @@ export default {
       const athleteId = await getAthleteIdFromRequest(request, env);
       if (!athleteId) return new Response('Unauthorised', { status: 401 });
       const liked: string[] = env.ROWING_COURSES ? JSON.parse((await env.ROWING_COURSES.get(`liked:${athleteId}`)) ?? '[]') : [];
-      return bundleKml(liked);
+      // CrewNerd syncs this file: the rower's own built courses ride along with the liked ones.
+      return bundleKml(liked, await builtRouteKmlFolders(env, athleteId));
     }
 
     // Single course KML
@@ -530,6 +539,9 @@ export default {
       if (!athleteId) {
         return jsonResponse({ error: 'Unauthorised' }, 401, true);
       }
+      if ((request.headers.get('Content-Type') ?? '').includes('application/json')) {
+        return handleSubmitCourseJson(request, env);
+      }
       const result = await handleSubmitKml(request, env);
       return result;
     }
@@ -717,7 +729,7 @@ async function fetchFromGitHub(url: string, contentType: string): Promise<Respon
   });
 }
 
-async function bundleKml(ids: string[]): Promise<Response> {
+async function bundleKml(ids: string[], extraFolders: string[] = []): Promise<Response> {
   const folders = await Promise.all(ids.map(async id => {
     const res = await fetch(`${COURSES_BASE}/kml/${id}.kml`);
     if (!res.ok) return '';
@@ -730,7 +742,7 @@ async function bundleKml(ids: string[]): Promise<Response> {
 <kml xmlns="http://www.opengis.net/kml/2.2">
   <Document>
     <name>rownative courses</name>
-    ${folders.filter(Boolean).join('\n    ')}
+    ${[...folders, ...extraFolders].filter(Boolean).join('\n    ')}
   </Document>
 </kml>`;
 
@@ -1461,6 +1473,34 @@ async function handleSubmitKml(request: Request, env: Env): Promise<Response> {
   }
 
   return jsonResponse({ prUrl: result.prUrl }, 200, true);
+}
+
+function userRouteDeps(env: Env): UserRouteDeps {
+  return {
+    getAthleteId: (request) => getAthleteIdFromRequest(request, env),
+    corsHeaders,
+    nextLibraryId: () => getNextAvailableCourseId(env),
+    openLibraryPr: async (course, kml) => {
+      const r = await openCoursePR(env, course, kml, 'builder');
+      return r.ok ? { ok: true, prUrl: r.prUrl } : { ok: false, error: r.error };
+    },
+  };
+}
+
+/** POST /api/courses/submit with a JSON body: a course in the courses/SCHEMA.md shape. */
+async function handleSubmitCourseJson(request: Request, env: Env): Promise<Response> {
+  let body: unknown;
+  try {
+    const text = await request.text();
+    if (text.length > MAX_KML_UPLOAD_BYTES) return jsonResponse({ error: 'Course too large (max 1 MB)' }, 413, true, request);
+    body = JSON.parse(text);
+  } catch {
+    return jsonResponse({ error: 'Expected a JSON course' }, 400, true, request);
+  }
+  const course = body && typeof body === 'object' && 'course' in body ? (body as { course: unknown }).course : body;
+  const res = await submitCourseJsonToLibrary(course, userRouteDeps(env));
+  if ('error' in res) return jsonResponse({ error: res.error }, res.status, true, request);
+  return jsonResponse({ prUrl: res.prUrl, id: res.libraryId }, 200, true, request);
 }
 
 async function handleUpdateKml(request: Request, env: Env): Promise<Response> {
@@ -2950,9 +2990,9 @@ type OpenCoursePRResult = { ok: true; prUrl: string } | { ok: false; error: stri
 
 async function openCoursePR(
   env: Env,
-  courseJson: CourseFromKml,
+  courseJson: CourseFromKml | CourseJson,
   kmlContent: string,
-  source: 'rowsandall' | 'web' = 'rowsandall'
+  source: 'rowsandall' | 'web' | 'builder' = 'rowsandall'
 ): Promise<OpenCoursePRResult> {
   const token = env.GITHUB_TOKEN;
   if (!token) return { ok: false, error: 'GitHub token not configured (GITHUB_TOKEN secret)' };
@@ -2965,13 +3005,17 @@ async function openCoursePR(
   const branchName = `import-course-${id}-${Date.now()}`;
   const courseName = courseJson.name ?? id;
   const title =
-    source === 'web'
-      ? `Add course ${id} from web submission`
-      : `Import course ${id} from Rowsandall`;
+    source === 'builder'
+      ? `Add course ${id} from the route builder`
+      : source === 'web'
+        ? `Add course ${id} from web submission`
+        : `Import course ${id} from Rowsandall`;
   const body =
-    source === 'web'
-      ? `Submitted via rownative.icu. Course: ${courseName}`
-      : `Migrated from Rowsandall export. Course: ${courseName}`;
+    source === 'builder'
+      ? `Built with the rownative.icu route builder and checked with the validate_course rules. Course: ${courseName}`
+      : source === 'web'
+        ? `Submitted via rownative.icu. Course: ${courseName}`
+        : `Migrated from Rowsandall export. Course: ${courseName}`;
 
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,

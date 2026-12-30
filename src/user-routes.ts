@@ -1,0 +1,323 @@
+/**
+ * Rower-built courses from the rownative.icu route builder (rownative/courses#34).
+ *
+ *   GET    /api/me/routes                 list mine
+ *   POST   /api/me/routes                 save { course, visibility, params }
+ *   GET    /api/me/routes/{id}            read one of mine
+ *   PUT    /api/me/routes/{id}            update course / visibility / params
+ *   DELETE /api/me/routes/{id}            delete (not once submitted)
+ *   POST   /api/me/routes/{id}/submit     open a library PR with the course JSON
+ *   GET    /api/routes/{id}[.kml|.gpx]    public for link/submitted (CORS *), owner-only for private
+ *
+ * Every course is normalised and checked with the validate_course.py rules (errors and
+ * warnings both refuse), so whatever is stored or downloaded passes the library's PR check.
+ */
+import { isNameAllowed } from './content-filter';
+import { courseKmlFolder, courseToGpx, courseToKml } from './course-export';
+import {
+	polygonCentroid,
+	polygonChainLengthM,
+	stripDuplicateClosingVertex,
+	validateCourse,
+	type CourseJson,
+	type CourseJsonPolygon,
+	type LatLon,
+} from './course-validate';
+
+export type Visibility = 'private' | 'link' | 'submitted';
+
+export const MAX_ROUTES_PER_ATHLETE = 100;
+export const MAX_ROUTE_BODY_BYTES = 1024 * 1024;
+const MAX_POLYGONS = 300;
+const MAX_POLYGON_POINTS = 64;
+const MAX_PATH_POINTS = 5000;
+const ROUTE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+export const BUILDER_SUBMITTED_BY = 'rownative.icu route builder';
+
+export interface OpenPrResult {
+	ok: boolean;
+	prUrl?: string;
+	error?: string;
+}
+
+export interface UserRouteDeps {
+	getAthleteId(request: Request): Promise<string | null>;
+	corsHeaders(request: Request): Record<string, string>;
+	/** Next free numeric library id (courses/{id}.json). */
+	nextLibraryId(): Promise<string>;
+	/** Open the library PR for a course (JSON + KML). */
+	openLibraryPr(course: CourseJson, kml: string): Promise<OpenPrResult>;
+}
+
+interface RouteRow {
+	id: string;
+	athlete_id: string;
+	visibility: Visibility;
+	course_json: string;
+	params_json: string | null;
+	pr_url: string | null;
+	library_id: string | null;
+	created_at: string;
+	updated_at: string;
+}
+
+function json(body: unknown, status: number, headers: Record<string, string> = {}): Response {
+	return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers } });
+}
+
+/** Random, unguessable id: a `link` course is shared by knowing it. */
+export function newRouteId(): string {
+	const bytes = crypto.getRandomValues(new Uint8Array(9));
+	const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+	let s = 'r-';
+	for (const b of bytes) s += alphabet[b % 36] + alphabet[(b >> 4) % 36];
+	return s.slice(0, 16);
+}
+
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const round6 = (v: number) => Math.round(v * 1e6) / 1e6;
+
+function cleanPoint(p: unknown): LatLon | null {
+	if (!p || typeof p !== 'object') return null;
+	const lat = num((p as Record<string, unknown>).lat);
+	const lon = num((p as Record<string, unknown>).lon);
+	if (lat === null || lon === null || lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+	return { lat: round6(lat), lon: round6(lon) };
+}
+
+/**
+ * Keep only schema fields, cap sizes, and recompute what the server owns: id, status,
+ * submitted_by, distance_m (the centroid chain) and the centre. Returns an error string or the course.
+ */
+export function normaliseBuiltCourse(raw: unknown, id: string): CourseJson | string {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'course must be an object';
+	const c = raw as Record<string, unknown>;
+	const name = typeof c.name === 'string' ? c.name.trim().slice(0, 120) : '';
+	if (!name) return 'The course needs a name';
+	const nameCheck = isNameAllowed(name);
+	if (!nameCheck.allowed) return 'Please choose a different course name';
+	const country = typeof c.country === 'string' ? c.country.trim().slice(0, 60) : '';
+	if (!country) return 'The course needs a country';
+	const notes = typeof c.notes === 'string' ? c.notes.trim().slice(0, 2000) : '';
+	if (!Array.isArray(c.polygons) || c.polygons.length < 2) return 'At least two polygons required';
+	if (c.polygons.length > MAX_POLYGONS) return `At most ${MAX_POLYGONS} gates`;
+	const polygons: CourseJsonPolygon[] = [];
+	for (let i = 0; i < c.polygons.length; i++) {
+		const p = c.polygons[i] as Record<string, unknown> | null;
+		if (!p || !Array.isArray(p.points) || p.points.length < 3 || p.points.length > MAX_POLYGON_POINTS) return `Polygon ${i}: 3 to ${MAX_POLYGON_POINTS} points required`;
+		const points = p.points.map(cleanPoint);
+		if (points.some((q) => q === null)) return `Polygon ${i}: every point needs a numeric lat and lon`;
+		const order = num(p.order);
+		polygons.push({ name: typeof p.name === 'string' && p.name.trim() ? p.name.trim().slice(0, 40) : `Gate ${i}`, order: order === null ? i : order, points: points as LatLon[] });
+	}
+	polygons.sort((a, b) => a.order - b.order);
+	polygons.forEach((p, i) => (p.order = i));
+	let path: LatLon[] | undefined;
+	if (c.path !== undefined && c.path !== null) {
+		if (!Array.isArray(c.path) || c.path.length < 2 || c.path.length > MAX_PATH_POINTS) return `path: 2 to ${MAX_PATH_POINTS} points required`;
+		const pts = c.path.map(cleanPoint);
+		if (pts.some((q) => q === null)) return 'path: every point needs a numeric lat and lon';
+		path = pts as LatLon[];
+	}
+	const cs = polygons.map((p) => polygonCentroid(stripDuplicateClosingVertex(p.points)));
+	const course: CourseJson = {
+		id,
+		name,
+		country,
+		center_lat: round6(cs.reduce((s, q) => s + q.lat, 0) / cs.length),
+		center_lon: round6(cs.reduce((s, q) => s + q.lon, 0) / cs.length),
+		distance_m: Math.round(polygonChainLengthM(polygons)),
+		status: 'provisional',
+		submitted_by: BUILDER_SUBMITTED_BY,
+		polygons,
+	};
+	if (notes) course.notes = notes;
+	if (path) course.path = path;
+	return course;
+}
+
+/** Normalise then validate; returns the course or a message the rower can act on. */
+export function checkBuiltCourse(raw: unknown, id: string): { course: CourseJson } | { error: string } {
+	const course = normaliseBuiltCourse(raw, id);
+	if (typeof course === 'string') return { error: course };
+	const v = validateCourse(course);
+	if (!v.ok) return { error: `Course check failed: ${v.error}` };
+	if (v.warnings.length) return { error: `Course check failed: ${v.warnings.join('; ')}` };
+	return { course };
+}
+
+function toApi(row: RouteRow) {
+	return {
+		id: row.id,
+		visibility: row.visibility,
+		course: JSON.parse(row.course_json) as CourseJson,
+		params: row.params_json ? JSON.parse(row.params_json) : null,
+		prUrl: row.pr_url,
+		libraryId: row.library_id,
+		createdAt: row.created_at,
+		updatedAt: row.updated_at,
+	};
+}
+
+function cleanParams(raw: unknown): string | null {
+	if (raw === undefined || raw === null) return null;
+	const s = JSON.stringify(raw);
+	return s.length <= 20_000 ? s : null;
+}
+
+async function readJson(request: Request): Promise<Record<string, unknown> | Response> {
+	const len = Number(request.headers.get('Content-Length') ?? '0');
+	if (len > MAX_ROUTE_BODY_BYTES) return json({ error: 'Course too large (max 1 MB)' }, 413);
+	const text = await request.text();
+	if (text.length > MAX_ROUTE_BODY_BYTES) return json({ error: 'Course too large (max 1 MB)' }, 413);
+	try {
+		const body = JSON.parse(text) as unknown;
+		if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('not an object');
+		return body as Record<string, unknown>;
+	} catch {
+		return json({ error: 'Expected a JSON object' }, 400);
+	}
+}
+
+async function getRow(env: Env, id: string): Promise<RouteRow | null> {
+	return (await env.DB!.prepare('SELECT * FROM user_routes WHERE id = ?').bind(id).first<RouteRow>()) ?? null;
+}
+
+/** The rower's own built courses as KML folders, for the CrewNerd liked-courses bundle. */
+export async function builtRouteKmlFolders(env: Env, athleteId: string): Promise<string[]> {
+	if (!env.DB) return [];
+	try {
+		const { results } = await env.DB.prepare('SELECT course_json FROM user_routes WHERE athlete_id = ? ORDER BY updated_at DESC').bind(athleteId).all<{ course_json: string }>();
+		return (results ?? []).map((r) => courseKmlFolder(JSON.parse(r.course_json) as CourseJson, { crewnerd: true }));
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Submit a course JSON to the library: assign a library id and open the PR.
+ * Shared by /api/me/routes/{id}/submit and the JSON form of /api/courses/submit.
+ */
+export async function submitCourseJsonToLibrary(raw: unknown, deps: UserRouteDeps): Promise<{ prUrl: string; libraryId: string } | { error: string; status: number }> {
+	const libraryId = await deps.nextLibraryId();
+	const checked = checkBuiltCourse(raw, libraryId);
+	if ('error' in checked) return { error: checked.error, status: 400 };
+	const pr = await deps.openLibraryPr(checked.course, courseToKml(checked.course, { crewnerd: true }));
+	if (!pr.ok || !pr.prUrl) return { error: pr.error ?? 'Failed to create pull request', status: 502 };
+	return { prUrl: pr.prUrl, libraryId };
+}
+
+/** Handles the routes above; returns null when the path is not one of them. */
+export async function handleUserRoutes(request: Request, env: Env, path: string, deps: UserRouteDeps): Promise<Response | null> {
+	const method = request.method;
+
+	// Public read: GET /api/routes/{id}[.json|.kml|.gpx]
+	const pub = path.match(/^\/api\/routes\/([A-Za-z0-9_-]{1,128})(?:\.(json|kml|gpx))?\/?$/);
+	if (pub) {
+		if (method !== 'GET' && method !== 'HEAD') return null;
+		if (!env.DB) return json({ error: 'Service temporarily unavailable' }, 503);
+		const row = await getRow(env, pub[1]);
+		let isPublic = !!row && row.visibility !== 'private';
+		if (row && !isPublic) {
+			const athleteId = await deps.getAthleteId(request);
+			if (athleteId !== row.athlete_id) return json({ error: 'Not found' }, 404, { 'Access-Control-Allow-Origin': '*' });
+		}
+		if (!row) return json({ error: 'Not found' }, 404, { 'Access-Control-Allow-Origin': '*' });
+		// Public courses: any origin, never credentials. Private: the owner on rownative.icu only.
+		const cors: Record<string, string> = isPublic ? { 'Access-Control-Allow-Origin': '*' } : deps.corsHeaders(request);
+		const course = JSON.parse(row.course_json) as CourseJson;
+		const ext = pub[2] ?? 'json';
+		const cache = isPublic ? 'public, max-age=60' : 'private, no-store';
+		if (ext === 'kml') {
+			return new Response(courseToKml(course), { headers: { 'Content-Type': 'application/vnd.google-earth.kml+xml', 'Content-Disposition': `attachment; filename="${row.id}.kml"`, 'Cache-Control': cache, ...cors } });
+		}
+		if (ext === 'gpx') {
+			return new Response(courseToGpx(course), { headers: { 'Content-Type': 'application/gpx+xml', 'Content-Disposition': `attachment; filename="${row.id}.gpx"`, 'Cache-Control': cache, ...cors } });
+		}
+		return new Response(JSON.stringify(course, null, 2), { headers: { 'Content-Type': 'application/json', 'Cache-Control': cache, ...cors } });
+	}
+
+	if (path !== '/api/me/routes' && path !== '/api/me/routes/' && !path.startsWith('/api/me/routes/')) return null;
+	const cors = deps.corsHeaders(request);
+	const athleteId = await deps.getAthleteId(request);
+	if (!athleteId) return json({ error: 'Sign in with intervals.icu to save courses' }, 401, cors);
+	if (!env.DB) return json({ error: 'Service temporarily unavailable' }, 503, cors);
+	const db = env.DB;
+
+	if (path === '/api/me/routes' || path === '/api/me/routes/') {
+		if (method === 'GET') {
+			const { results } = await db.prepare('SELECT * FROM user_routes WHERE athlete_id = ? ORDER BY updated_at DESC').bind(athleteId).all<RouteRow>();
+			return json({ routes: (results ?? []).map(toApi) }, 200, cors);
+		}
+		if (method === 'POST') {
+			const body = await readJson(request);
+			if (body instanceof Response) return body;
+			const count = await db.prepare('SELECT COUNT(*) AS n FROM user_routes WHERE athlete_id = ?').bind(athleteId).first<{ n: number }>();
+			if ((count?.n ?? 0) >= MAX_ROUTES_PER_ATHLETE) return json({ error: `You can keep up to ${MAX_ROUTES_PER_ATHLETE} built courses. Delete one first.` }, 409, cors);
+			const visibility = body.visibility === 'link' ? 'link' : body.visibility === undefined || body.visibility === 'private' ? 'private' : null;
+			if (!visibility) return json({ error: 'visibility must be private or link' }, 400, cors);
+			const id = newRouteId();
+			const checked = checkBuiltCourse(body.course, id);
+			if ('error' in checked) return json({ error: checked.error }, 400, cors);
+			const now = new Date().toISOString();
+			await db
+				.prepare('INSERT INTO user_routes (id, athlete_id, visibility, course_json, params_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+				.bind(id, athleteId, visibility, JSON.stringify(checked.course), cleanParams(body.params), now, now)
+				.run();
+			const row = await getRow(env, id);
+			return json({ route: toApi(row!) }, 201, cors);
+		}
+		return json({ error: 'Method not allowed' }, 405, cors);
+	}
+
+	const m = path.match(/^\/api\/me\/routes\/([A-Za-z0-9_-]{1,128})(\/submit)?\/?$/);
+	if (!m || !ROUTE_ID_RE.test(m[1])) return json({ error: 'Not found' }, 404, cors);
+	const row = await getRow(env, m[1]);
+	if (!row || row.athlete_id !== athleteId) return json({ error: 'Not found' }, 404, cors);
+
+	if (m[2]) {
+		if (method !== 'POST') return json({ error: 'Method not allowed' }, 405, cors);
+		if (row.visibility === 'submitted') return json({ error: 'Already submitted', prUrl: row.pr_url }, 409, cors);
+		const res = await submitCourseJsonToLibrary(JSON.parse(row.course_json), deps);
+		if ('error' in res) return json({ error: res.error }, res.status, cors);
+		await db
+			.prepare("UPDATE user_routes SET visibility = 'submitted', pr_url = ?, library_id = ?, updated_at = ? WHERE id = ?")
+			.bind(res.prUrl, res.libraryId, new Date().toISOString(), row.id)
+			.run();
+		return json({ prUrl: res.prUrl, route: toApi((await getRow(env, row.id))!) }, 200, cors);
+	}
+
+	if (method === 'GET') return json({ route: toApi(row) }, 200, cors);
+
+	if (method === 'PUT') {
+		const body = await readJson(request);
+		if (body instanceof Response) return body;
+		let visibility: Visibility = row.visibility;
+		if (body.visibility !== undefined) {
+			if (row.visibility === 'submitted') return json({ error: 'A submitted course stays public' }, 409, cors);
+			if (body.visibility !== 'private' && body.visibility !== 'link') return json({ error: 'visibility must be private or link' }, 400, cors);
+			visibility = body.visibility;
+		}
+		let courseJson = row.course_json;
+		if (body.course !== undefined) {
+			if (row.visibility === 'submitted') return json({ error: 'A submitted course follows the library update flow' }, 409, cors);
+			const checked = checkBuiltCourse(body.course, row.id);
+			if ('error' in checked) return json({ error: checked.error }, 400, cors);
+			courseJson = JSON.stringify(checked.course);
+		}
+		const params = body.params !== undefined ? cleanParams(body.params) : row.params_json;
+		await db
+			.prepare('UPDATE user_routes SET visibility = ?, course_json = ?, params_json = ?, updated_at = ? WHERE id = ?')
+			.bind(visibility, courseJson, params, new Date().toISOString(), row.id)
+			.run();
+		return json({ route: toApi((await getRow(env, row.id))!) }, 200, cors);
+	}
+
+	if (method === 'DELETE') {
+		if (row.visibility === 'submitted') return json({ error: 'A submitted course can no longer be deleted here' }, 409, cors);
+		await db.prepare('DELETE FROM user_routes WHERE id = ?').bind(row.id).run();
+		return json({ deleted: row.id }, 200, cors);
+	}
+
+	return json({ error: 'Method not allowed' }, 405, cors);
+}
