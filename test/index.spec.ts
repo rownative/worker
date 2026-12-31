@@ -232,6 +232,36 @@ describe('Rowing Courses Worker', () => {
 		});
 	});
 
+	describe('Public challenge reads (any origin, no credentials)', () => {
+		const ORIGIN = 'https://maximum-trainer.github.io';
+		const publicReads = [
+			'https://rownative.icu/api/challenges?status=active',
+			'https://rownative.icu/api/challenges/nonexistent-challenge-id-xyz',
+			// /results is left out: with no migrations in the test D1 its handler throws before a response exists.
+			'https://rownative.icu/api/challenges/nonexistent-challenge-id-xyz/results/r1/track',
+		];
+		for (const url of publicReads) {
+			it(`GET ${new URL(url).pathname} can be read from another site`, async () => {
+				const response = await fetchAndWait(url, { headers: { Origin: ORIGIN } });
+				expect(response.headers.get('Access-Control-Allow-Origin')).toBe('*');
+				expect(response.headers.get('Access-Control-Allow-Credentials')).toBeNull();
+			});
+		}
+
+		it('a signed-in challenge route keeps the rownative-only grant', async () => {
+			const response = await fetchAndWait('https://rownative.icu/api/challenges/x/submit', {
+				method: 'POST',
+				headers: { Origin: ORIGIN },
+			});
+			expect(response.headers.get('Access-Control-Allow-Origin')).toBe('https://rownative.icu');
+		});
+
+		it('GET /api/me still answers only rownative and localhost', async () => {
+			const response = await fetchAndWait('https://rownative.icu/api/me', { headers: { Origin: ORIGIN } });
+			expect(response.headers.get('Access-Control-Allow-Origin')).toBe('https://rownative.icu');
+		});
+	});
+
 	describe('Phase 2a - Course times', () => {
 		it('GET /api/me/activities returns 401 when not authenticated', async () => {
 			const response = await fetchAndWait('https://rownative.icu/api/me/activities');
